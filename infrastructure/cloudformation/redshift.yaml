@@ -1,0 +1,116 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Citi Transaction Pipeline — Redshift cluster, parameter group, subnet group,
+  and IAM role for S3 COPY access.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [dev, staging, prod]
+    Default: dev
+  MasterUsername:
+    Type: String
+    Default: etl_user
+  MasterUserPassword:
+    Type: String
+    NoEcho: true
+  NodeType:
+    Type: String
+    Default: ra3.4xlarge
+    AllowedValues: [dc2.large, dc2.8xlarge, ra3.xlplus, ra3.4xlarge, ra3.16xlarge]
+  NumberOfNodes:
+    Type: Number
+    Default: 2
+  ProcessedBucket:
+    Type: String
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+
+Resources:
+  RedshiftS3Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "citi-redshift-s3-role-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: redshift.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: S3ReadAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub "arn:aws:s3:::${ProcessedBucket}"
+                  - !Sub "arn:aws:s3:::${ProcessedBucket}/*"
+
+  RedshiftSubnetGroup:
+    Type: AWS::Redshift::ClusterSubnetGroup
+    Properties:
+      Description: Subnet group for Citi Redshift cluster
+      SubnetIds: !Ref SubnetIds
+
+  RedshiftParameterGroup:
+    Type: AWS::Redshift::ClusterParameterGroup
+    Properties:
+      Description: Citi transaction DW parameters
+      ParameterGroupFamily: redshift-1.0
+      Parameters:
+        - ParameterName: enable_user_activity_logging
+          ParameterValue: "true"
+        - ParameterName: require_ssl
+          ParameterValue: "true"
+        - ParameterName: wlm_json_configuration
+          ParameterValue: !Sub |
+            [
+              {"query_group":["etl"],"query_group_wild_card":0,"user_group":[],"user_group_wild_card":0,"concurrency_scaling":"auto","rules":[{"rule_name":"etl_memory","predicate":[{"metric_name":"query_cpu_usage_percent","operator":">","value":75}],"action":"hop","value":300}],"priority":"normal","queue_type":"auto","auto_wlm":true},
+              {"query_group":["adhoc"],"query_group_wild_card":0,"user_group":[],"user_group_wild_card":0,"concurrency_scaling":"auto","priority":"low","queue_type":"auto","auto_wlm":true},
+              {"short_query_queue":true}
+            ]
+
+  RedshiftCluster:
+    Type: AWS::Redshift::Cluster
+    Properties:
+      ClusterIdentifier: !Sub "citi-txn-cluster-${Environment}"
+      DBName: transactions_dw
+      MasterUsername: !Ref MasterUsername
+      MasterUserPassword: !Ref MasterUserPassword
+      NodeType: !Ref NodeType
+      ClusterType: !If [SingleNode, single-node, multi-node]
+      NumberOfNodes: !If [SingleNode, !Ref "AWS::NoValue", !Ref NumberOfNodes]
+      ClusterSubnetGroupName: !Ref RedshiftSubnetGroup
+      ClusterParameterGroupName: !Ref RedshiftParameterGroup
+      IamRoles:
+        - !GetAtt RedshiftS3Role.Arn
+      Encrypted: true
+      PubliclyAccessible: false
+      EnhancedVpcRouting: true
+      LoggingProperties:
+        BucketName: !Ref ProcessedBucket
+        S3KeyPrefix: "redshift-audit-logs/"
+      AutomatedSnapshotRetentionPeriod: 7
+      Tags:
+        - Key: Project
+          Value: citi-txn-pipeline
+        - Key: Environment
+          Value: !Ref Environment
+
+Conditions:
+  SingleNode: !Equals [!Ref NumberOfNodes, 1]
+
+Outputs:
+  ClusterEndpoint:
+    Value: !GetAtt RedshiftCluster.Endpoint.Address
+  ClusterPort:
+    Value: !GetAtt RedshiftCluster.Endpoint.Port
+  RedshiftIAMRoleArn:
+    Value: !GetAtt RedshiftS3Role.Arn

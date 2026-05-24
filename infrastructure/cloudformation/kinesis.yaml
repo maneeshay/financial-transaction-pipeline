@@ -1,0 +1,80 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Citi Transaction Pipeline — Kinesis Data Stream and Enhanced Fan-Out consumer.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [dev, staging, prod]
+    Default: dev
+  ShardCount:
+    Type: Number
+    Default: 4
+    Description: Number of shards. 1 shard = 1 MB/s ingest, 2 MB/s read.
+  RetentionHours:
+    Type: Number
+    Default: 168  # 7 days
+    MinValue: 24
+    MaxValue: 8760
+
+Resources:
+  TransactionStream:
+    Type: AWS::Kinesis::Stream
+    Properties:
+      Name: !Sub "citi-transactions-stream-${Environment}"
+      ShardCount: !Ref ShardCount
+      RetentionPeriodHours: !Ref RetentionHours
+      StreamEncryption:
+        EncryptionType: KMS
+        KeyId: !Ref StreamKMSKey
+      Tags:
+        - Key: Project
+          Value: citi-txn-pipeline
+        - Key: Environment
+          Value: !Ref Environment
+
+  StreamKMSKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: CMK for Kinesis stream encryption
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root"
+            Action: "kms:*"
+            Resource: "*"
+
+  StreamKMSKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub "alias/citi-txn-kinesis-${Environment}"
+      TargetKeyId: !Ref StreamKMSKey
+
+  # CloudWatch alarm for stream-level throttling
+  GetRecordsThrottlingAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "citi-kinesis-throttling-${Environment}"
+      MetricName: GetRecords.IteratorAgeMilliseconds
+      Namespace: AWS/Kinesis
+      Dimensions:
+        - Name: StreamName
+          Value: !Ref TransactionStream
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 60000  # 1 minute iterator age = consumer falling behind
+      ComparisonOperator: GreaterThanThreshold
+
+Outputs:
+  StreamName:
+    Value: !Ref TransactionStream
+    Export:
+      Name: !Sub "citi-kinesis-stream-name-${Environment}"
+  StreamArn:
+    Value: !GetAtt TransactionStream.Arn
+    Export:
+      Name: !Sub "citi-kinesis-stream-arn-${Environment}"

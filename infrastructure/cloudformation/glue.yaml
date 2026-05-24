@@ -1,0 +1,128 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Citi Transaction Pipeline — AWS Glue database, crawler, job, and IAM role.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [dev, staging, prod]
+    Default: dev
+  RawBucket:
+    Type: String
+  ProcessedBucket:
+    Type: String
+  GlueScriptsBucket:
+    Type: String
+  WorkerType:
+    Type: String
+    Default: G.2X
+    AllowedValues: [G.1X, G.2X, G.4X, G.8X]
+  NumberOfWorkers:
+    Type: Number
+    Default: 10
+
+Resources:
+  GlueIAMRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "citi-glue-etl-role-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: glue.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole
+      Policies:
+        - PolicyName: S3Access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub "arn:aws:s3:::${RawBucket}/*"
+                  - !Sub "arn:aws:s3:::${ProcessedBucket}/*"
+                  - !Sub "arn:aws:s3:::${GlueScriptsBucket}/*"
+                  - !Sub "arn:aws:s3:::${RawBucket}"
+                  - !Sub "arn:aws:s3:::${ProcessedBucket}"
+              - Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricData
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: "*"
+
+  TransactionsDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Sub "citi_transactions_db_${Environment}"
+        Description: "Citi financial transaction pipeline catalog"
+
+  RawTransactionsCrawler:
+    Type: AWS::Glue::Crawler
+    Properties:
+      Name: !Sub "citi-txn-raw-crawler-${Environment}"
+      Role: !GetAtt GlueIAMRole.Arn
+      DatabaseName: !Ref TransactionsDatabase
+      Targets:
+        S3Targets:
+          - Path: !Sub "s3://${RawBucket}/transactions/"
+      SchemaChangePolicy:
+        UpdateBehavior: UPDATE_IN_DATABASE
+        DeleteBehavior: MARK_AS_DELETED
+      Schedule:
+        ScheduleExpression: "cron(0 * * * ? *)"  # hourly
+
+  ETLJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: !Sub "citi-txn-etl-job-${Environment}"
+      Role: !GetAtt GlueIAMRole.Arn
+      Command:
+        Name: glueetl
+        ScriptLocation: !Sub "s3://${GlueScriptsBucket}/glue-scripts/citi-txn-etl-job.py"
+        PythonVersion: "3"
+      GlueVersion: "4.0"
+      WorkerType: !Ref WorkerType
+      NumberOfWorkers: !Ref NumberOfWorkers
+      Timeout: 60
+      DefaultArguments:
+        "--job-bookmark-option": "job-bookmark-enable"
+        "--enable-metrics": "true"
+        "--enable-continuous-cloudwatch-log": "true"
+        "--enable-spark-ui": "true"
+        "--spark-event-logs-path": !Sub "s3://${ProcessedBucket}/spark-logs/"
+        "--TempDir": !Sub "s3://${ProcessedBucket}/tmp/glue/"
+        "--source_database": !Ref TransactionsDatabase
+        "--target_bucket": !Ref ProcessedBucket
+      MaxRetries: 1
+      ExecutionProperty:
+        MaxConcurrentRuns: 1
+
+  ETLJobTrigger:
+    Type: AWS::Glue::Trigger
+    Properties:
+      Name: !Sub "citi-txn-etl-hourly-${Environment}"
+      Type: SCHEDULED
+      Schedule: "cron(5 * * * ? *)"
+      StartOnCreation: true
+      Actions:
+        - JobName: !Ref ETLJob
+
+Outputs:
+  GlueRoleArn:
+    Value: !GetAtt GlueIAMRole.Arn
+  GlueDatabaseName:
+    Value: !Ref TransactionsDatabase
+  GlueJobName:
+    Value: !Ref ETLJob
