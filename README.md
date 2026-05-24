@@ -372,5 +372,5 @@ Failed records are written to `s3://citi-txn-processed/quarantine/YYYY/MM/DD/HH/
 
 ## License
 
-Copyright © 2024 Citigroup Inc. All rights reserved.
+Copyright © 2026 Manisha Yadav. All rights reserved.
 See [LICENSE](LICENSE) for terms.
